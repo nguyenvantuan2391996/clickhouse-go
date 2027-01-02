@@ -1,6 +1,10 @@
 package clickhouse
 
 import (
+	"database/sql"
+	std_driver "database/sql/driver"
+	"errors"
+	"fmt"
 	"net/netip"
 	"testing"
 	"time"
@@ -254,6 +258,101 @@ func TestFormatEpochBeforeUnixEpoch(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, formatEpoch(tm, tc.digits))
+		})
+	}
+}
+
+// testValuer is a struct Valuer, so its fmt.Sprint text is not its Value().
+type testValuer struct {
+	value std_driver.Value
+	err   error
+}
+
+func (v testValuer) Value() (std_driver.Value, error) { return v.value, v.err }
+
+// testStringerValuer has a String() text that is not its Value().
+type testStringerValuer int64
+
+func (v testStringerValuer) String() string                   { return "name" }
+func (v testStringerValuer) Value() (std_driver.Value, error) { return int64(v), nil }
+
+// testPointerValuer has a pointer receiver that panics on a nil pointer.
+type testPointerValuer struct{ s string }
+
+func (v *testPointerValuer) Value() (std_driver.Value, error) { return v.s, nil }
+
+// Issue #2221: a driver.Valuer binds as the result of Value(), at the top level
+// and inside arrays and maps.
+func TestBindQueryOrAppendParametersValuer(t *testing.T) {
+	tm := time.Unix(1700000000, 0)
+	om := NewOrderedMap()
+	om.Put("k", sql.NullInt64{Int64: 1, Valid: true})
+
+	for _, tc := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"valid NullString", sql.NullString{String: "alice", Valid: true}, "alice"},
+		{"NULL NullString", sql.NullString{}, `\N`},
+		{"pointer to NullString", &sql.NullString{String: "alice", Valid: true}, "alice"},
+		{"nil *NullString", (*sql.NullString)(nil), `\N`},
+		{"nil pointer with a pointer receiver", (*testPointerValuer)(nil), `\N`},
+		{"escaped string", sql.NullString{String: "a\tb\\N", Valid: true}, `a\tb\\N`},
+		{"NullInt64", sql.NullInt64{Int64: 42, Valid: true}, "42"},
+		{"NullBool", sql.NullBool{Bool: true, Valid: true}, "true"},
+		{"NullTime", sql.NullTime{Time: tm, Valid: true}, "1700000000"},
+		{"bytes", testValuer{value: []byte("AB")}, "AB"},
+		{"nil bytes", testValuer{value: []byte(nil)}, `\N`},
+		{"Value() wins over String()", testStringerValuer(7), "7"},
+		{"uuid", uuid.MustParse("4b6e5a9e-27f8-4d0f-a6a5-1f4f6f0c9d11"), "4b6e5a9e-27f8-4d0f-a6a5-1f4f6f0c9d11"},
+		{"array", []sql.NullString{{String: "it's", Valid: true}, {}}, `['it\'s', NULL]`},
+		{"array of pointers", []*sql.NullString{{String: "x", Valid: true}, nil}, "['x', NULL]"},
+		{"array of nil pointers with a pointer receiver", []*testPointerValuer{{s: "x"}, nil}, "['x', NULL]"},
+		{"array of bytes", []testValuer{{value: []byte("AB")}, {value: []byte(nil)}}, "['AB', NULL]"},
+		{"nested array", [][]sql.NullInt64{{{Int64: 1, Valid: true}, {}}}, "[[1, NULL]]"},
+		{"ArraySet", ArraySet{sql.NullInt64{Int64: 1, Valid: true}}, "[1]"},
+		{"map value", map[string]sql.NullInt64{"k": {Int64: 1, Valid: true}}, "{'k':1}"},
+		{"map key", map[sql.NullString]int{{String: "k", Valid: true}: 1}, "{'k':1}"},
+		{"ordered map value", om, "{'k':1}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := &QueryOptions{}
+			_, err := bindQueryOrAppendParameters(true, options, "SELECT {p:String}", time.UTC, Named("p", tc.value))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, options.parameters["p"])
+		})
+	}
+}
+
+func TestBindQueryOrAppendParametersValuerError(t *testing.T) {
+	errValue := errors.New("no value")
+	for _, value := range []any{
+		testValuer{err: errValue},
+		[]testValuer{{err: errValue}},
+		map[string]testValuer{"k": {err: errValue}},
+	} {
+		t.Run(fmt.Sprintf("%T", value), func(t *testing.T) {
+			_, err := bindQueryOrAppendParameters(true, &QueryOptions{}, "SELECT {p:String}", time.UTC, Named("p", value))
+			require.ErrorIs(t, err, errValue)
+		})
+	}
+}
+
+func TestBindNestedValuer(t *testing.T) {
+	values := []sql.NullString{{String: "x", Valid: true}, {}}
+	for _, tc := range []struct {
+		query string
+		arg   any
+	}{
+		{"SELECT @p", Named("p", values)},
+		{"SELECT ?", values},
+		{"SELECT $1", values},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			got, err := bind(time.UTC, tc.query, tc.arg)
+			require.NoError(t, err)
+			assert.Equal(t, "SELECT ['x', NULL]", got)
 		})
 	}
 }

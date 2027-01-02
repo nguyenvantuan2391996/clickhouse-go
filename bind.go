@@ -464,6 +464,27 @@ func callValuerValue(vr std_driver.Valuer) (std_driver.Value, error) {
 	return vr.Value()
 }
 
+// nestedValuerValue returns the result of Value() if v, an element of an array,
+// a map or a set, is a driver.Valuer, and v itself if not. The callers of
+// formatValue do the same for a top-level value. A nil pointer stays as it is,
+// because formatValueAt writes it as NULL.
+func nestedValuerValue(v any) (any, error) {
+	vr, ok := v.(std_driver.Valuer)
+	if !ok || isNilParamValue(v) {
+		return v, nil
+	}
+	value, err := callValuerValue(vr)
+	if err != nil {
+		return nil, err
+	}
+	// []byte from a Valuer is String data. As a nested value, formatValueAt
+	// would write it as Array(UInt8).
+	if b, ok := value.([]byte); ok && b != nil {
+		return string(b), nil
+	}
+	return value, nil
+}
+
 func bindNamed(tz *time.Location, query string, args ...any) (_ string, err error) {
 	var (
 		lastMatchIndex = -1
@@ -647,6 +668,12 @@ func formatValue(tz *time.Location, scale TimeUnit, v any, mode formatMode) (str
 func formatValueAt(tz *time.Location, scale TimeUnit, v any, mode formatMode, nested bool) (string, error) {
 	quote := func(v string) string {
 		return "'" + stringQuoteReplacer.Replace(v) + "'"
+	}
+	if nested {
+		var err error
+		if v, err = nestedValuerValue(v); err != nil {
+			return "", err
+		}
 	}
 	switch v := v.(type) {
 	case nil:

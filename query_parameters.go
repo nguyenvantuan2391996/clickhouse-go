@@ -1,6 +1,7 @@
 package clickhouse
 
 import (
+	std_driver "database/sql/driver"
 	"errors"
 	"fmt"
 	"reflect"
@@ -66,12 +67,25 @@ func bindQueryOrAppendParameters(paramsProtocolSupport bool, options *QueryOptio
 					options.parameters[p.Name] = `\N`
 					continue
 				}
+				// A Valuer is sent as the result of Value(), as with @name.
+				// That result can be nil, for example for a NULL sql.NullString.
+				value := p.Value
+				if fn, ok := value.(std_driver.Valuer); ok {
+					var err error
+					if value, err = callValuerValue(fn); err != nil {
+						return "", fmt.Errorf("query parameter %q: %w", p.Name, err)
+					}
+					if isNilParamValue(value) {
+						options.parameters[p.Name] = `\N`
+						continue
+					}
+				}
 				// Strings, byte slices, and times at the top level are sent raw,
 				// without quotes: the server reads a whole parameter value as-is,
 				// and only quotes values nested inside arrays, maps, and
 				// tuples. formatValue below applies the nested (quoted)
 				// rules, so these skip it.
-				switch v := p.Value.(type) {
+				switch v := value.(type) {
 				case string:
 					options.parameters[p.Name] = namedStringEscaper.Replace(v)
 					continue
@@ -110,7 +124,7 @@ func bindQueryOrAppendParameters(paramsProtocolSupport bool, options *QueryOptio
 					options.parameters[p.Name] = v.String()
 					continue
 				}
-				strVal, err := formatValue(timezone, Seconds, p.Value, formatParamText)
+				strVal, err := formatValue(timezone, Seconds, value, formatParamText)
 				if err != nil {
 					return "", err
 				}
